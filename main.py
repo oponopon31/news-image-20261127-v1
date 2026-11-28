@@ -33,7 +33,15 @@ def destination():
     """Where the image goes: $MAKEFUN_OUTPUT_DIR, else /output, else here."""
     chosen = os.environ.get("MAKEFUN_OUTPUT_DIR")
     if chosen:
-        return os.path.join(chosen, IMAGE)
+        # A stale or mistyped env var must not crash the run: if the
+        # named path exists but is not a directory, or cannot be
+        # written to, fall through to the /output-or-here default.
+        if os.path.isdir(chosen) and os.access(chosen, os.W_OK):
+            return os.path.join(chosen, IMAGE)
+        sys.stderr.write(
+            "warning: MAKEFUN_OUTPUT_DIR %r is not a writable directory; "
+            "using the default output location\n" % chosen
+        )
     if os.path.isdir("/output"):
         return os.path.join("/output", IMAGE)
     return repo_file(IMAGE)
@@ -46,6 +54,33 @@ def check_png(blob):
     width, height = struct.unpack(">II", blob[16:24])
     if width > MAX_SIDE or height > MAX_SIDE:
         raise ValueError("image is larger than 1024x1024")
+    # IHDR fields follow the size: bit depth at byte 24, colour type at
+    # byte 25, then compression, filter and interlace methods at 26-28.
+    # This entry is a plain 8-bit truecolour image, so reject anything
+    # that claims otherwise instead of copying it on silently.
+    bit_depth = blob[24]
+    if bit_depth != 8:
+        raise ValueError("unsupported PNG bit depth: %d (need 8)" % bit_depth)
+    colour_type = blob[25]
+    if colour_type not in (2, 6):
+        raise ValueError(
+            "unsupported PNG colour type: %d (need 2 or 6)" % colour_type
+        )
+    compression = blob[26]
+    if compression != 0:
+        raise ValueError(
+            "unsupported PNG compression method: %d (need 0)" % compression
+        )
+    filter_method = blob[27]
+    if filter_method != 0:
+        raise ValueError(
+            "unsupported PNG filter method: %d (need 0)" % filter_method
+        )
+    interlace = blob[28]
+    if interlace not in (0, 1):
+        raise ValueError(
+            "unsupported PNG interlace method: %d (need 0 or 1)" % interlace
+        )
     if len(blob) > MAX_BYTES:
         raise ValueError("image is larger than 1 MiB")
     # A whole image: the IEND chunk must be the last 12 bytes, with the
@@ -71,6 +106,10 @@ def main():
 
     with open(target, "rb") as handle:
         again = handle.read()
+    if len(again) != len(blob):
+        raise ValueError(
+            "written copy is %d bytes, expected %d" % (len(again), len(blob))
+        )
     if hashlib.sha256(again).hexdigest() != fingerprint:
         raise ValueError("written copy differs from the repository asset")
 
